@@ -25,7 +25,8 @@ def main() -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
-    logger = RunLogger(log_dir=LOG_DIR)
+    # The condition goes into every log line, but never to the model
+    logger = RunLogger(log_dir=LOG_DIR, fields={"condition": config.condition})
     started = time.monotonic()
     logger.log(
         "run_start",

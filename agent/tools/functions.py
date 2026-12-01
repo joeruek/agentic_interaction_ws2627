@@ -5,12 +5,16 @@ import urllib.error
 import urllib.request
 from datetime import date
 from typing import Any
+from uuid import uuid4
 
+from agent.config import REPO_ROOT
 from custom_packages.model_config import Config
 from custom_packages.tool import ToolOutcome
 
 HTTP_TIMEOUT_S = 10
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# HH:MM from 00:00 to 23:59, always two digits (as in the mock data: "09:00")
+HOUR_24 = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 CITY_SLUG = re.compile(r"^[a-z]+(-[a-z]+)*$")
 SEPARATORS = re.compile(r"[\s_]+")
 # Applied before NFKD: German umlauts are spelled out (ü -> ue, not u), and the
@@ -30,6 +34,7 @@ LETTER_MAP = str.maketrans(
         "þ": "th",
     }
 )
+CALENDAR_EVENTS_PATH = REPO_ROOT / "var"
 
 
 def _validate_date(day: Any) -> ToolOutcome | None:
@@ -70,6 +75,16 @@ def _invalid_city(param: str, value: Any) -> ToolOutcome:
         },
         status="invalid_input",
         message=f"Invalid {param} argument {value!r}",
+    )
+
+
+def _validate_time(time_value: Any) -> ToolOutcome | None:
+    if isinstance(time_value, str) and HOUR_24.match(time_value):
+        return None
+    return ToolOutcome(
+        content={"error": f"Invalid time {time_value!r}; expected HH:MM in 24H format"},
+        status="invalid_input",
+        message=f"Invalid time argument {time_value!r}",
     )
 
 
@@ -311,4 +326,55 @@ def get_weather(config: Config, arguments: dict[str, Any]) -> ToolOutcome:
         status="success",
         summary={"http_status": 200},
         message=f"Weather will be like {weather_condition} at {city} on {day}",
+    )
+
+
+##
+
+
+def create_appointment(config: Config, arguments: dict[str, Any]) -> ToolOutcome:
+    day = arguments.get("date")
+    start = arguments.get("start")
+    end = arguments.get("end")
+    title: str = arguments.get("title")
+    location = arguments.get("location", "")
+
+    if invalid_date := _validate_date(day):
+        return invalid_date
+    if invalid_start := _validate_time(start):
+        return invalid_start
+    if invalid_end := _validate_time(end):
+        return invalid_end
+    if end <= start:
+        return ToolOutcome(
+            content={"error": "end must be after start"},
+            status="invalid_input",
+            message="Time continuity has failed.",
+        )
+    if not isinstance(title, str) or not title.strip():
+        return ToolOutcome(
+            content={
+                "error": "Title can not be empty",
+            },
+            status="invalid_input",
+            message="Empty title argument",
+        )
+    appointment_record = {
+        "id": f"local-{uuid4().hex[:6]}",
+        "date": day,
+        "start": start,
+        "end": end,
+        "all_day": start == "00:00" and end == "23:59",
+        "title": title,
+        "location": location,
+    }
+    CALENDAR_EVENTS_PATH.mkdir(exist_ok=True)
+    path = CALENDAR_EVENTS_PATH / "calendar.jsonl"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(appointment_record, ensure_ascii=False) + "\n")
+    return ToolOutcome(
+        content={"created": appointment_record},
+        status="success",
+        summary={"id": appointment_record["id"]},
+        message=f"Created {title!r} on {day} {start}-{end}",
     )

@@ -14,3 +14,5 @@ class Config:
     api_key: str = ""
     data_base_url: str = ""
     max_steps: int = 8
+    condition: str = ""
+    auto_approve: bool = False

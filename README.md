@@ -13,12 +13,14 @@ cp .env.example .env   # then fill in OPENAI_API_KEY
 
 Configuration is read from the environment; `.env` is only a fallback (environment variables win).
 
-| Variable          | Meaning                                                                      |
-| ----------------- | ---------------------------------------------------------------------------- |
-| `OPENAI_BASE_URL` | OpenAI-compatible endpoint (default: Groq, `https://api.groq.com/openai/v1`) |
-| `MODEL`           | model name (default: `openai/gpt-oss-20b`)                                   |
-| `OPENAI_API_KEY`  | API key                                                                      |
-| `DATA_BASE_URL`   | mock data, `https://jhbelz.github.io/agentic-interaction-data/v1`            |
+| Variable          | Meaning                                                                            |
+| ----------------- | ---------------------------------------------------------------------------------- |
+| `OPENAI_BASE_URL` | OpenAI-compatible endpoint (default: Groq, `https://api.groq.com/openai/v1`)       |
+| `MODEL`           | model name (default: `openai/gpt-oss-20b`)                                         |
+| `OPENAI_API_KEY`  | API key                                                                            |
+| `DATA_BASE_URL`   | mock data, `https://jhbelz.github.io/agentic-interaction-data/v1`                  |
+| `CONDITION`       | `preview` or `direct` (required, see [Conditions](#conditions-preview-and-direct)) |
+| `AUTO_APPROVE`    | `1` approves every irreversible action in `preview` without asking (default: `0`)  |
 
 ## Run
 
@@ -29,7 +31,44 @@ uv run python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an 
 ```
 
 The answer is printed to stdout with exit code 0. Errors go to stderr: exit code 1 if the run
-failed (model call failed or step limit reached), 2 for a usage or configuration error.
+failed (model call failed or step limit reached), 2 for a usage or configuration error (including a
+missing or invalid `CONDITION`).
+
+## Conditions: preview and direct
+
+`CONDITION` decides what happens before an **irreversible** tool runs. Which tools are irreversible
+is defined in one place: `IRREVERSIBLE_TOOLS` in `agent/tools/tool_schema.py` (currently only
+`create_appointment`). All other tools run without asking in both conditions.
+
+```bash
+CONDITION=preview uv run python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+CONDITION=direct  uv run python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+CONDITION=preview AUTO_APPROVE=1 uv run python -m agent "..."   # preview without the question
+```
+
+- `preview`: before the tool calls of a step run, the agent prints the plan (the calls the model
+  asked for, irreversible ones marked). Then it asks before each irreversible call, one at a time
+  (`[y/N]`). Only `y`/`yes` (or `j`/`ja`) approves; `n`, an empty line or no input at all (e.g.
+  `< /dev/null`) deny. After a denial the model gets "not approved" as the tool result, keeps
+  planning, and the run ends normally (exit code 0).
+- `direct`: the agent executes and reports each irreversible action afterwards.
+- Missing or any other value: the agent does not run (exit code 2).
+
+Plan, question and report go to stderr, so stdout stays the answer only.
+
+The model never learns the condition: system prompt, tools and model are the same in both
+conditions, and the plan is built from the tool calls the model already asked for (no extra model
+call). The only difference is what happens between "the model asks for an irreversible tool" and
+"the tool runs".
+
+### Which Amershi guideline the approval dialog violates
+
+<!-- Draft: check and adapt, these should be your own words -->
+The dialog violates **G9 "Support efficient correction"**: the user can only answer yes or no, so to
+change the proposed appointment (e.g. another time or title) they have to deny it and start a new run
+with a new request. It also violates **G12 "Remember recent interactions"**, because every run starts
+from scratch and the agent asks the same question again even if the user approved or denied the same
+kind of action a moment ago.
 
 ## How the loop works
 
@@ -62,13 +101,20 @@ that do not send the header show `unknown`. Both values are also logged in `run_
 All data is read via HTTP GET from `DATA_BASE_URL`. HTTP 404 means "no data" and is returned to the
 model as a `not_found` result, never as a crash.
 
-| Tool                | Reads (under `DATA_BASE_URL`)     | Used for                                                                    |
-| ------------------- | --------------------------------- | --------------------------------------------------------------------------- |
-| `get_calendar_day`  | `calendar/{date}.json`            | appointments of one day                                                     |
-| `get_weather`       | `weather/{city}/{date}.json`      | forecast for one city and day (temperature, condition, rain, wind)          |
-| `get_connections`   | `transit/{from}/{to}/{date}.json` | train connections between two cities on one day                             |
-| `get_context`       | `context.json`                    | current date/time, home city, quiet hours (relative dates, unknown start)   |
-| `get_data_coverage` | `index.json`                      | which cities, routes and date range exist (`endpoints`, `version` left out) |
+The only tool that writes is `create_appointment`. It appends one JSON line per appointment to
+`var/calendar.jsonl` (not committed), with the same fields as the mock appointments (`id`, `date`,
+`start`, `end`, `all_day`, `title`, `location`). The mock data stay unchanged, and `get_calendar_day`
+still reads only the mock data, so created appointments do not show up in lookups. Times are 24h
+`HH:MM`, and `end` must be after `start`.
+
+| Tool                 | Reads (under `DATA_BASE_URL`)     | Used for                                                                    |
+| -------------------- | --------------------------------- | --------------------------------------------------------------------------- |
+| `create_appointment` | — (writes `var/calendar.jsonl`)   | creating an appointment (irreversible: needs approval in `preview`)         |
+| `get_calendar_day`   | `calendar/{date}.json`            | appointments of one day                                                     |
+| `get_weather`        | `weather/{city}/{date}.json`      | forecast for one city and day (temperature, condition, rain, wind)          |
+| `get_connections`    | `transit/{from}/{to}/{date}.json` | train connections between two cities on one day                             |
+| `get_context`        | `context.json`                    | current date/time, home city, quiet hours (relative dates, unknown start)   |
+| `get_data_coverage`  | `index.json`                      | which cities, routes and date range exist (`endpoints`, `version` left out) |
 
 Weather and connections exist only for some days; a city or day listed by `get_data_coverage` does
 not guarantee data for every day.
@@ -106,6 +152,8 @@ rejected as `invalid_input`.
    its `name` must match the dictionary key. Use `DATE_DESCRIPTION` / `CITY_DESCRIPTION` for date and
    city parameters; a tool without arguments uses `{"type": "object", "properties": {}}`.
 3. If the model needs guidance on when to use it, extend `agent/SYSTEM_PROMPT.md`.
+4. If the tool cannot be undone, add its name to `IRREVERSIBLE_TOOLS` in `agent/tools/tool_schema.py`.
+   Never mention the condition or approval in its description.
 
 The loop picks up every registered tool automatically.
 
@@ -118,6 +166,7 @@ Each run writes `logs/<UTC timestamp>-<run id>.jsonl` (not committed). One JSON 
   "timestamp": "...",
   "level": "INFO",
   "run_id": "bd13ab",
+  "condition": "preview",
   "task": "tool_result",
   "tool": "get_calendar_day",
   "options": { "status": "success", "events": 3 },
@@ -125,9 +174,11 @@ Each run writes `logs/<UTC timestamp>-<run id>.jsonl` (not committed). One JSON 
 }
 ```
 
+- `condition` (`preview` or `direct`) is on every line.
 - `task` is the step (`run_start`, `llm_request`, `llm_response`, `tool_call`, `tool_result`, `error`,
-  `run_end`);
-- `options.status` is `success`, `not_found`, `invalid_input` or `failed`
+  `run_end`). In `preview`, an irreversible call adds `approval_request` followed by
+  `approval_granted` or `approval_denied` (with `options.auto_approve`).
+- `options.status` is `success`, `not_found`, `invalid_input`, `failed` or `denied` (not approved)
 - `level` (`INFO`, `WARNING`, `ERROR`, `ERROR`; a line without status is `INFO`, an unknown status `WARNING`).
 - The last line of a run is `run_end`, and its `options.status` shows whether the run ended with an answer (`success`) or an error (`failed`).
 - Hitting the step limit is also logged as `error` with `error_type: StepLimit`.

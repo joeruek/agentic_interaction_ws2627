@@ -8,6 +8,7 @@ from openai.types.chat import ChatCompletionFunctionToolParam
 from custom_packages.tool import Tool
 
 from .functions import (
+    create_appointment,
     get_calendar_day,
     get_connections,
     get_context,
@@ -25,6 +26,9 @@ CITY_DESCRIPTION = (
     "Umlauts become ae/oe/ue/ss, other accents are dropped, spaces become '-'. "
     "Examples: München/Munich -> 'muenchen', Köln/Cologne -> 'koeln', "
     "New York -> 'new-york', Kraków -> 'krakow'."
+)
+TIME_DESCRIPTION = (
+    "Time in 24 hours format HH:MM, e.g. 13:58. Use ':' as hour and minute separator."
 )
 
 TOOLS_SCHEMAS: dict[str, Tool] = {
@@ -128,7 +132,47 @@ TOOLS_SCHEMAS: dict[str, Tool] = {
         },
         run=get_weather,
     ),
+    "create_appointment": Tool(
+        description={
+            "type": "function",
+            "function": {
+                "name": "create_appointment",
+                "description": (
+                    "Create an appointment in the user's calendar (date, start and end time, "
+                    "title, optional location). Use this when the user asks to block time, add, "
+                    "schedule or put something into the calendar. For relative dates call "
+                    "get_context first."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "date": {"type": "string", "description": DATE_DESCRIPTION},
+                        "start": {"type": "string", "description": TIME_DESCRIPTION},
+                        "end": {"type": "string", "description": TIME_DESCRIPTION},
+                        "title": {"type": "string", "description": "Name for event"},
+                        "location": {
+                            "type": "string",
+                            "description": "Location for the event to occur",
+                        },
+                    },
+                    "required": ["date", "start", "end", "title"],
+                },
+            },
+        },
+        run=create_appointment,
+    ),
 }
+
+
+# The one place that defines which tools are irreversible. In CONDITION=preview the
+# approval step asks before each of these; all other tools always run without asking.
+# create_appointment is listed because the agent has no tool to delete an appointment
+# again: from the agent's side, the write cannot be undone.
+IRREVERSIBLE_TOOLS: frozenset[str] = frozenset({"create_appointment"})
+
+
+def is_irreversible(name: str) -> bool:
+    return name in IRREVERSIBLE_TOOLS
 
 
 def get_tool_descriptions() -> list[ChatCompletionFunctionToolParam]:

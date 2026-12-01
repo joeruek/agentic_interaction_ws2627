@@ -12,12 +12,15 @@ LEVEL_BY_STATUS = {
     "not_found": "WARNING",
     "invalid_input": "ERROR",
     "failed": "ERROR",
+    "denied": "INFO",  # the user said no: a normal decision, not a fault
 }
 
 
 class RunLogger:
-    def __init__(self, log_dir: Path) -> None:
+    def __init__(self, log_dir: Path, fields: dict[str, Any] | None = None) -> None:
+        """`fields` are added to every line of the run, e.g. {"condition": "preview"}."""
         self.run_id = uuid.uuid4().hex[:6]
+        self.fields = fields or {}
         log_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         self.path = log_dir / f"{stamp}-{self.run_id}.jsonl"
@@ -48,6 +51,7 @@ class RunLogger:
             .replace("+00:00", "Z"),
             "level": level,
             "run_id": self.run_id,
+            **self.fields,
             "task": task,
             "tool": tool,
             "options": options,

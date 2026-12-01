@@ -172,5 +172,6 @@ poetry.toml
 pyrightconfig.json
 
 
-# model logs
+# Project specific ignored files/folder
 logs/
+var/

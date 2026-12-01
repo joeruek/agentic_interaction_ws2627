@@ -3,6 +3,7 @@
 import json
 import time
 from os import path
+from typing import Any
 
 from openai import APIStatusError, OpenAI, OpenAIError
 from openai.types.chat import (
@@ -16,7 +17,8 @@ from custom_packages.model_config import Config
 from custom_packages.token_usage import TokenUsage
 from custom_packages.tool import ToolOutcome
 
-from .tools import get_schemas, get_tool_descriptions
+from .approval import ask_approval, report_action, show_plan
+from .tools import get_schemas, get_tool_descriptions, is_irreversible
 
 
 class AgentError(Exception):
@@ -111,6 +113,22 @@ def run(
                 ],
             }
         )
+        if config.condition == "preview":
+            # Show the plan before anything of this step runs. The plan is just the calls
+            # the model already asked for: no extra model call, so the model sees exactly
+            # the same in both conditions.
+            show_plan(
+                [
+                    (
+                        c.function.name,
+                        _parse_arguments(c.function.arguments),
+                        is_irreversible(c.function.name),
+                    )
+                    for c in message.tool_calls
+                    if isinstance(c, ChatCompletionMessageFunctionToolCall)
+                ],
+                note=message.content,
+            )
         for call in message.tool_calls:
             if not isinstance(call, ChatCompletionMessageFunctionToolCall):
                 # Only function tools are registered; answer custom calls with an error
@@ -132,15 +150,22 @@ def run(
 
             # From now on Pylance knows that the calls are function kind call, not custom
             name = call.function.name
-            try:
-                arguments = json.loads(call.function.arguments or "{}")
-            except ValueError:
-                arguments = call.function.arguments
+            arguments = _parse_arguments(call.function.arguments)
             logger.log(
                 "tool_call", "Calling tool", tool=name, step=step, arguments=arguments
             )
+            # Approval step: only in preview, only for irreversible tools
+            approved = True
+            if config.condition == "preview" and is_irreversible(name):
+                approved = _approve(config, logger, name, arguments, step)
             started = time.monotonic()
-            outcome = _execute(config, name, call.function.arguments)
+            outcome = (
+                _execute(config, name, call.function.arguments)
+                if approved
+                else _denied(name)
+            )
+            if config.condition == "direct" and is_irreversible(name):
+                report_action(name, arguments, outcome)
             logger.log(
                 "tool_result",
                 outcome.message,
@@ -165,6 +190,51 @@ def run(
         error_type="StepLimit",
     )
     raise AgentError(f"no final answer after {config.max_steps} steps")
+
+
+def _parse_arguments(raw_arguments: str) -> Any:
+    """The call's arguments as JSON, or the raw string if they are not valid JSON (for logs/plan)."""
+    try:
+        return json.loads(raw_arguments or "{}")
+    except ValueError:
+        return raw_arguments
+
+
+def _approve(
+    config: Config, logger: RunLogger, name: str, arguments: Any, step: int
+) -> bool:
+    """Ask before one irreversible call (preview only) and log the request and the decision."""
+    logger.log(
+        "approval_request",
+        f"Asking approval for {name!r}",
+        tool=name,
+        step=step,
+        arguments=arguments,
+    )
+    approved = ask_approval(name, arguments, config.auto_approve)
+    logger.log(
+        "approval_granted" if approved else "approval_denied",
+        f"{name!r} {'approved' if approved else 'not approved'}",
+        tool=name,
+        step=step,
+        auto_approve=config.auto_approve,
+    )
+    return approved
+
+
+def _denied(name: str) -> ToolOutcome:
+    """The tool result the model gets after a denial: it keeps planning, the run goes on."""
+    return ToolOutcome(
+        {
+            "approved": False,
+            "error": (
+                "The user did not approve this action, so it was not executed. "
+                "Do not retry it; continue without it and tell the user."
+            ),
+        },
+        "denied",
+        message=f"{name!r} not executed: approval denied",
+    )
 
 
 def _execute(config: Config, name: str, raw_arguments: str) -> ToolOutcome:
