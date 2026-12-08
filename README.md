@@ -21,6 +21,7 @@ Configuration is read from the environment; `.env` is only a fallback (environme
 | `DATA_BASE_URL`   | mock data, `https://jhbelz.github.io/agentic-interaction-data/v1`                  |
 | `CONDITION`       | `preview` or `direct` (required, see [Conditions](#conditions-preview-and-direct)) |
 | `AUTO_APPROVE`    | `1` approves every irreversible action in `preview` without asking (default: `0`)  |
+| `NOW`             | optional, replaces `now` from `context.json` (see [Trigger mode](#trigger-mode))   |
 
 ## Run
 
@@ -32,7 +33,64 @@ uv run python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an 
 
 The answer is printed to stdout with exit code 0. Errors go to stderr: exit code 1 if the run
 failed (model call failed or step limit reached), 2 for a usage or configuration error (including a
-missing or invalid `CONDITION`).
+missing or invalid `CONDITION` or an invalid `NOW`).
+
+## Trigger mode
+
+```bash
+uv run python -m agent --trigger
+```
+
+`NOW` has the same format as `now` in the context (`YYYY-MM-DDTHH:MM`, e.g. `2026-10-29T23:10`).
+
+Without a question, the agent decides for itself whether there is anything to do. It is a single
+run, as a cron entry would start it: it reads the context once, acts at most once, and exits.
+
+1. It reads `context.json` from `DATA_BASE_URL` on every run: current time (`now`), quiet hours,
+   home city and signals. If `NOW` is set, it replaces `now`. This also applies to the
+   `get_context` tool, so the model sees the same time as the trigger.
+2. The **code** decides, not the model (`decide()` in `agent/trigger.py`):
+   - within the quiet hours (e.g. `22:00`–`07:00`, which wraps past midnight; the start time counts
+     as quiet, the end time no longer does): do nothing,
+   - no signal in the context: do nothing.
+
+   In both cases the reason is printed to stdout and the run ends with exit code 0 without any
+   model call. Staying silent is a correct result, not an error.
+3. Otherwise the first signal becomes a task (`build_task()`), and the normal agent loop works on
+   it like on a question. The task tells the model to create an appointment only if the tool
+   results show a solution that really fits, and otherwise to create nothing and explain why.
+
+Whether the agent asks before creating an appointment is still decided by `CONDITION`, not by the
+trigger. The task text is the same in both conditions. As before, the answer (or the reason for
+doing nothing) goes to stdout, and plan, question and report go to stderr. If `context.json` cannot
+be read or is malformed, the run fails with exit code 1.
+
+Inside the quiet hours (does nothing and says why):
+
+```bash
+NOW=2026-10-29T23:10 CONDITION=direct uv run python -m agent --trigger
+# Nothing to do: it is 23:10, within the quiet hours (22:00-07:00), so the agent stays silent (1 signal(s) not acted on).
+```
+
+Outside the quiet hours (works on the signal: no travel time between the standup in Ulm and the
+workshop in Munich):
+
+```bash
+NOW=2026-10-29T07:20 CONDITION=direct uv run python -m agent --trigger
+```
+
+With the mock data there is no feasible solution: the standup ends at 10:00 in Ulm, and the last
+train to Munich leaves at 09:12. So the agent creates nothing and reports that.
+
+To test the case without a signal, serve a local copy of the mock data (README of the data
+repository, "Ohne Netz") and set `"signals": []` in its `v1/context.json`:
+
+```bash
+git clone https://github.com/jhbelz/agentic-interaction-data.git
+cd agentic-interaction-data && python -m http.server 8000   # after editing v1/context.json
+DATA_BASE_URL=http://localhost:8000/v1 CONDITION=direct uv run python -m agent --trigger
+# Nothing to do: the context contains no signal.
+```
 
 ## Conditions: preview and direct
 
@@ -167,6 +225,7 @@ Each run writes `logs/<UTC timestamp>-<run id>.jsonl` (not committed). One JSON 
   "level": "INFO",
   "run_id": "bd13ab",
   "condition": "preview",
+  "origin": "request",
   "task": "tool_result",
   "tool": "get_calendar_day",
   "options": { "status": "success", "events": 3 },
@@ -175,12 +234,19 @@ Each run writes `logs/<UTC timestamp>-<run id>.jsonl` (not committed). One JSON 
 ```
 
 - `condition` (`preview` or `direct`) is on every line.
+- `origin` is on every line: `request` for a run with a question, `trigger` for `--trigger`.
 - `task` is the step (`run_start`, `llm_request`, `llm_response`, `tool_call`, `tool_result`, `error`,
   `run_end`). In `preview`, an irreversible call adds `approval_request` followed by
   `approval_granted` or `approval_denied` (with `options.auto_approve`).
-- `options.status` is `success`, `not_found`, `invalid_input`, `failed` or `denied` (not approved)
+- A triggered run logs `trigger_decision` right after `run_start`. Its message is the reason, and
+  its options are `act` (true/false), `now`, `now_source` (`env` if `NOW` was set, else `context`),
+  `quiet_hours`, `signal` (the signal that triggered the run, or `null`) and `agent_task` (the task
+  built from the signal, or `null`).
+- `options.status` is `success`, `not_found`, `invalid_input`, `failed`, `denied` (not approved) or
+  `skipped` (triggered run with nothing to do)
 - `level` (`INFO`, `WARNING`, `ERROR`, `ERROR`; a line without status is `INFO`, an unknown status `WARNING`).
-- The last line of a run is `run_end`, and its `options.status` shows whether the run ended with an answer (`success`) or an error (`failed`).
+- The last line of a run is `run_end`, and its `options.status` shows whether the run ended with an
+  answer (`success`), an error (`failed`), or, for a triggered run, without acting (`skipped`).
 - Hitting the step limit is also logged as `error` with `error_type: StepLimit`.
 
 ## Dependencies

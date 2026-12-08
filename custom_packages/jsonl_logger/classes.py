@@ -13,6 +13,7 @@ LEVEL_BY_STATUS = {
     "invalid_input": "ERROR",
     "failed": "ERROR",
     "denied": "INFO",  # the user said no: a normal decision, not a fault
+    "skipped": "INFO",  # a triggered run with nothing to do: correct behavior, not a fault
 }
 
 

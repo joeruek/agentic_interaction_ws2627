@@ -16,3 +16,5 @@ class Config:
     max_steps: int = 8
     condition: str = ""
     auto_approve: bool = False
+    # NOW: replaces the time from context.json (YYYY-MM-DDTHH:MM)
+    now: str | None = None

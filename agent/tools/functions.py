@@ -163,6 +163,17 @@ def get_calendar_day(config: Config, arguments: dict[str, Any]) -> ToolOutcome:
 ##
 
 
+def load_context(config: Config) -> dict[str, Any] | ToolOutcome:
+    """
+    Reads `context.json`. If NOW is set, its value replaces the context's `now`.
+    Shared by the get_context tool and the trigger (agent/trigger.py), so both see the same time.
+    """
+    data = _fetch_json(f"{config.data_base_url}/context.json", "context")
+    if isinstance(data, ToolOutcome) or config.now is None:
+        return data
+    return {**data, "now": config.now}
+
+
 def get_context(config: Config, _arguments: dict[str, Any]) -> ToolOutcome:
     """
     Function that is used to gather further information about user,
@@ -179,7 +190,7 @@ def get_context(config: Config, _arguments: dict[str, Any]) -> ToolOutcome:
 
         _arguments (dict[str, Any]): Empty dict, no argument is needed.
     """
-    data = _fetch_json(f"{config.data_base_url}/context.json", "context")
+    data = load_context(config)
     if isinstance(data, ToolOutcome):
         return data
 
